@@ -46,12 +46,8 @@ import './providers/index.js';
 import { brightSelect } from './lib/bright-select.js';
 import { offerClaudeOnFailure } from './lib/claude-handoff.js';
 import { setPickedProvider } from './lib/picked-provider.js';
-import {
-  applyToEnv,
-  parseFlags,
-  printHelp,
-  readFromEnv,
-} from './lib/setup-config-parse.js';
+import { getPickedTemplate, setPickedTemplate } from './lib/picked-template.js';
+import { applyToEnv, parseFlags, printHelp, readFromEnv } from './lib/setup-config-parse.js';
 import { runAdvancedScreen } from './lib/setup-config-screen.js';
 import { runWindowedStep } from './lib/windowed-runner.js';
 import { runUninstallFlow } from './uninstall/flow.js';
@@ -63,8 +59,26 @@ import { claudeCliAvailable, resolveTimezoneViaClaude } from './lib/tz-from-clau
 import * as setupLog from './logs.js';
 import { ensureAnswer, fail, runQuietChild, runQuietStep, spawnQuiet } from './lib/runner.js';
 import { emit as phEmit } from './lib/diagnostics.js';
-import { accentGreen, brandBody, brandBold, brandChip, dimWrap, fitToWidth, fmtDuration, note, wrapForGutter } from './lib/theme.js';
+import {
+  accentGreen,
+  brandBody,
+  brandBold,
+  brandChip,
+  dimWrap,
+  fitToWidth,
+  fmtDuration,
+  note,
+  wrapForGutter,
+} from './lib/theme.js';
 import { isValidTimezone } from '../src/timezone.js';
+import { TEMPLATES_DIR } from '../src/config.js';
+import {
+  cloneRegistry,
+  copyTemplate,
+  listTemplatesFromDir,
+  type ClonedRegistry,
+  type TemplateEntry,
+} from './templates.js';
 
 const CLI_AGENT_NAME = 'Terminal Agent';
 const RUN_START = Date.now();
@@ -185,8 +199,17 @@ async function main(): Promise<void> {
     }
   }
 
+  // First-agent template pick, before the (long) sandbox build. Skipped on
+  // resume paths: the env carries the original pass's pick into the re-exec'd
+  // child, and a "no template" answer must not be re-asked.
+  if (!isResume) {
+    await runTemplateSetup();
+  }
+
   if (!skip.has('container')) {
-    p.log.message(brandBody(dimWrap('Your assistant lives in its own sandbox. It can only see what you explicitly share.', 4)));
+    p.log.message(
+      brandBody(dimWrap('Your assistant lives in its own sandbox. It can only see what you explicitly share.', 4)),
+    );
     p.log.message(
       brandBody(
         dimWrap(
@@ -302,9 +325,7 @@ async function main(): Promise<void> {
       const res = await runQuietStep(
         'onecli',
         {
-          running: reuse
-            ? 'Hooking up to your existing OneCLI…'
-            : "Setting up OneCLI, your agent's vault…",
+          running: reuse ? 'Hooking up to your existing OneCLI…' : "Setting up OneCLI, your agent's vault…",
           done: 'OneCLI vault ready.',
         },
         reuse ? ['--reuse'] : [],
@@ -348,15 +369,10 @@ async function main(): Promise<void> {
       // style, idempotent: self-skips if already installed), rebuild the image
       // (the container step already ran, the Dockerfile just changed), then
       // load the payload's setup module so it self-registers.
-      const install = await runQuietChild(
-        `add-${agentProvider}`,
-        'bash',
-        [`setup/add-${agentProvider}.sh`],
-        {
-          running: `Installing ${agentProvider}…`,
-          done: `${agentProvider} installed.`,
-        },
-      );
+      const install = await runQuietChild(`add-${agentProvider}`, 'bash', [`setup/add-${agentProvider}.sh`], {
+        running: `Installing ${agentProvider}…`,
+        done: `${agentProvider} installed.`,
+      });
       if (!install.ok) {
         await fail(
           `add-${agentProvider}`,
@@ -497,7 +513,15 @@ async function main(): Promise<void> {
           const createRes = await runQuietChild(
             'create-terminal-agent',
             'pnpm',
-            ['exec', 'tsx', 'scripts/init-cli-agent.ts', '--display-name', displayName!, '--agent-name', terminalAgentName],
+            [
+              'exec',
+              'tsx',
+              'scripts/init-cli-agent.ts',
+              '--display-name',
+              displayName!,
+              '--agent-name',
+              terminalAgentName,
+            ],
             { running: `Creating ${terminalAgentName}…`, done: `${terminalAgentName} is ready.` },
           );
           if (!createRes.ok) {
@@ -576,6 +600,21 @@ async function main(): Promise<void> {
         );
       }
       if (result === BACK_TO_CHANNEL_SELECTION) backed = true;
+    }
+
+    // Only the six wired drivers hand the template pick to init-first-agent.
+    // Teams (manual finish), "other", and "skip" never reach it: tell the
+    // operator instead of silently dropping the pick.
+    const unappliedPick = getPickedTemplate();
+    if (unappliedPick && (channelChoice === 'teams' || channelChoice === 'other' || channelChoice === 'skip')) {
+      p.log.warn(
+        brandBody(
+          wrapForGutter(
+            `The "${unappliedPick}" template wasn't applied: this path doesn't auto-wire a first agent. Stamp it later with \`ncl groups create --template ${unappliedPick}\`.`,
+            4,
+          ),
+        ),
+      );
     }
   }
 
@@ -808,6 +847,143 @@ const INSTALLABLE_PROVIDERS = [
   { value: 'codex', label: 'Codex', hint: 'OpenAI — ChatGPT subscription or API key' },
 ] as const;
 
+/**
+ * First-agent template step, asked in the standard flow right before the
+ * sandbox build. An operator preset (--template-path / advanced screen) skips
+ * the picker after a cheap existence check — a typo'd ref would otherwise only
+ * blow up at the very end of setup, inside init-first-agent.
+ *
+ * Two local-first sources: the NanoClaw registry (cloned once; the chosen
+ * template copied into TEMPLATES_DIR) or the local templates/ folder. Either
+ * way the template ends up local; the ref rides the env across setup's
+ * re-execs and the channel drivers hand it to init-first-agent as an explicit
+ * `--template` flag. The normal auth step picks the runtime (templates carry
+ * no provider).
+ *
+ * An empty or unreachable source isn't fatal — the picker is re-offered, and
+ * "No template" always continues with a standard agent.
+ */
+async function runTemplateSetup(): Promise<void> {
+  const preset = getPickedTemplate();
+  if (preset) {
+    if (listTemplatesFromDir(TEMPLATES_DIR).some((t) => t.ref === preset)) {
+      applyTemplatePick(preset);
+      p.log.success(`Using template "${preset}".`);
+      return;
+    }
+    setPickedTemplate(undefined);
+    p.log.warn(`Template "${preset}" not found under ${TEMPLATES_DIR} — pick one below.`);
+  }
+
+  for (;;) {
+    const sourceKind = ensureAnswer(
+      await brightSelect<'none' | 'library' | 'local'>({
+        message: 'How should we create your first agent?',
+        options: [
+          { value: 'none', label: 'Fresh agent', hint: 'recommended — a blank personal agent you shape by chatting' },
+          { value: 'library', label: 'From the NanoClaw template library', hint: 'prebuilt agents' },
+          { value: 'local', label: 'From local templates', hint: `templates/ in this install` },
+        ],
+        initialValue: 'none',
+      }),
+    );
+    setupLog.userInput('template_source', sourceKind);
+    if (sourceKind === 'none') return;
+
+    const ref = sourceKind === 'library' ? await pickFromLibrary() : await pickFromLocal();
+    if (!ref) continue; // empty / unreachable source — re-offer the picker
+
+    applyTemplatePick(ref);
+    setupLog.userInput('template_ref', ref);
+    p.log.success(`Template "${ref}" selected.`);
+    return;
+  }
+}
+
+/**
+ * Stash the pick for the channel drivers (they pass it to init-first-agent as
+ * `--template`) and name the first agent after the template — unless the
+ * operator preset a name via NANOCLAW_AGENT_NAME.
+ */
+function applyTemplatePick(ref: string): void {
+  setPickedTemplate(ref);
+  if (!process.env.NANOCLAW_AGENT_NAME?.trim()) {
+    process.env.NANOCLAW_AGENT_NAME = ref.split('/').pop() ?? ref;
+  }
+}
+
+/** Clone the fixed registry, list it, and on pick copy the template into TEMPLATES_DIR. */
+async function pickFromLibrary(): Promise<string | undefined> {
+  const spin = p.spinner();
+  spin.start('Fetching the template library…');
+  let registry: ClonedRegistry;
+  try {
+    registry = cloneRegistry();
+  } catch (err) {
+    spin.stop('Could not reach the template library.');
+    const cause = err instanceof Error && err.cause instanceof Error ? err.cause.message : String(err);
+    setupLog.step('template-source', 'interactive', 0, { source: 'library', error: cause });
+    p.log.warn(err instanceof Error ? err.message : 'Could not reach the template library.');
+    return undefined;
+  }
+  try {
+    const templates = listTemplatesFromDir(registry.dir).filter((t) => t.ref !== '.');
+    if (templates.length === 0) {
+      spin.stop('The template library is empty.');
+      return undefined;
+    }
+    spin.stop(`Found ${templates.length} template${templates.length === 1 ? '' : 's'}.`);
+    const ref = await chooseTemplate(templates);
+    // Don't clobber a template the operator already has locally (and may have
+    // edited); keep their copy. A copy failure re-offers the picker rather than
+    // crashing setup.
+    if (fs.existsSync(path.join(TEMPLATES_DIR, ref))) {
+      p.log.info(`You already have "${ref}" in templates/ — keeping your local copy.`);
+    } else {
+      try {
+        copyTemplate(registry.dir, ref, TEMPLATES_DIR);
+      } catch (err) {
+        const cause = err instanceof Error ? err.message : String(err);
+        setupLog.step('template-copy', 'interactive', 0, { ref, error: cause });
+        p.log.warn(`Couldn't copy "${ref}" into templates/: ${cause}`);
+        return undefined;
+      }
+    }
+    return ref;
+  } finally {
+    registry.cleanup();
+  }
+}
+
+/** List whatever's already under TEMPLATES_DIR and pick one. */
+async function pickFromLocal(): Promise<string | undefined> {
+  // Drop a degenerate root-level template (ref "."): the supported layout is
+  // named subfolders, and a "." ref would yield a degenerate agent name.
+  const templates = listTemplatesFromDir(TEMPLATES_DIR).filter((t) => t.ref !== '.');
+  if (templates.length === 0) {
+    p.log.info(
+      `No local templates in ${TEMPLATES_DIR}. Add one (a folder with context/instructions.md) or use the library.`,
+    );
+    return undefined;
+  }
+  return chooseTemplate(templates);
+}
+
+async function chooseTemplate(templates: TemplateEntry[]): Promise<string> {
+  return ensureAnswer(
+    await p.autocomplete<string>({
+      message: 'Choose a template',
+      options: templates.map((t) => ({
+        value: t.ref,
+        label: t.name,
+        hint: t.ref.includes('/') ? t.ref : undefined,
+      })),
+      maxItems: 5,
+      placeholder: 'type to search',
+    }),
+  );
+}
+
 async function askAgentProviderChoice(): Promise<string> {
   const installed = listSetupProviders();
   const installedNames = new Set(installed.map((entry) => entry.value));
@@ -902,11 +1078,7 @@ async function runAuthStep(): Promise<void> {
       return runAuthStep();
     }
     setupLog.step('auth', 'skipped', 0, { REASON: 'user-skipped' });
-    p.log.warn(
-      brandBody(
-        'Claude sign-in skipped. Re-run setup or run `bash nanoclaw.sh` to finish later.',
-      ),
-    );
+    p.log.warn(brandBody('Claude sign-in skipped. Re-run setup or run `bash nanoclaw.sh` to finish later.'));
     return;
   }
 
@@ -1007,19 +1179,12 @@ async function runPasteAuth(method: 'oauth' | 'api'): Promise<void> {
  * Authorization header on the wire — the container only ever sees
  * ANTHROPIC_BASE_URL + a placeholder bearer.
  */
-async function runCustomEndpointAuth(
-  baseUrl: string,
-  token: string,
-): Promise<void> {
+async function runCustomEndpointAuth(baseUrl: string, token: string): Promise<void> {
   let host: string;
   try {
     host = new URL(baseUrl).hostname;
   } catch {
-    await fail(
-      'auth',
-      `Invalid Anthropic base URL: ${baseUrl}`,
-      'Check --anthropic-base-url and retry.',
-    );
+    await fail('auth', `Invalid Anthropic base URL: ${baseUrl}`, 'Check --anthropic-base-url and retry.');
     return;
   }
 
@@ -1286,7 +1451,10 @@ async function askOtherChannelName(): Promise<void | typeof BACK_TO_CHANNEL_SELE
       placeholder: 'e.g. matrix, github, linear, webex',
     }),
   );
-  const name = (answer as string).trim().toLowerCase().replace(/^\/?(add-)?/, '');
+  const name = (answer as string)
+    .trim()
+    .toLowerCase()
+    .replace(/^\/?(add-)?/, '');
   setupLog.userInput('other_channel', name);
   phEmit('channel_other_named', { channel: name });
   p.log.info(
@@ -1386,7 +1554,10 @@ function maybeReexecUnderSg(): void {
   if (spawnSync('which', ['sg'], { stdio: 'ignore' }).status !== 0) return;
 
   p.log.warn(brandBody('Docker socket not accessible in current group. Re-executing under `sg docker`.'));
-  const existingSkip = (process.env.NANOCLAW_SKIP ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+  const existingSkip = (process.env.NANOCLAW_SKIP ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
   const skipList = [...new Set([...existingSkip, ...setupLog.completedStepNames()])].join(',');
   const res = spawnSync('sg', ['docker', '-c', 'pnpm run setup:auto'], {
     stdio: 'inherit',

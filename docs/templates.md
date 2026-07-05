@@ -16,11 +16,16 @@ and copy a chosen one into your local `templates/` before stamping.
 
 ## Using a template
 
-**During install.** `bash nanoclaw.sh` opens the setup wizard. Choose **Template
-setup**, then either **NanoClaw template library** (clones the public registry,
-copies the template you pick into your local `templates/`) or **Local templates**
-(lists what's already in `templates/`). The normal auth step then picks the
-runtime, and the wizard stamps and wires your first agent.
+**During install.** `bash nanoclaw.sh` opens the setup wizard. In the standard
+flow, right before the sandbox build, the wizard asks whether to start your
+first agent from a template: **NanoClaw template library** (clones the public
+registry, copies the template you pick into your local `templates/`), **Local
+templates** (lists what's already in `templates/`), or **Fresh agent** for a
+blank personal agent. The pick rides to the first-agent script as an explicit
+`--template` flag. To preset it and skip the picker, use **Advanced** →
+**First-agent template** (or `--template-path <ref>` / `NANOCLAW_TEMPLATE_PATH`).
+The normal auth step then picks the runtime, and the wizard stamps and wires
+your first agent.
 
 **Anytime, via the CLI:**
 

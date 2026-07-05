@@ -36,6 +36,7 @@ import * as setupLog from '../logs.js';
 import { BACK_TO_CHANNEL_SELECTION, type ChannelFlowResult } from '../lib/back-nav.js';
 import { brightSelect } from '../lib/bright-select.js';
 import { askOperatorRole } from '../lib/role-prompt.js';
+import { templateCliArgs } from '../lib/picked-template.js';
 import { ensureAnswer, fail, runQuietChild } from '../lib/runner.js';
 import { accentGreen, note, wrapForGutter } from '../lib/theme.js';
 import { readEnvKey } from '../environment.js';
@@ -118,6 +119,7 @@ export async function runIMessageChannel(displayName: string): Promise<ChannelFl
       '--display-name', displayName,
       '--agent-name', agentName,
       '--role', role,
+      ...templateCliArgs(),
     ],
     {
       running: `Connecting ${agentName} to iMessage…`,

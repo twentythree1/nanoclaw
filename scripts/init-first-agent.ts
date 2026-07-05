@@ -25,7 +25,8 @@
  *     --display-name "Gavriel" \
  *     [--agent-name "Andy"] \
  *     [--welcome "System instruction: ..."] \
- *     [--role owner|admin|member]    # default: owner
+ *     [--role owner|admin|member] \  # default: owner
+ *     [--template <ref>]             # stamp from a template path under templates/ (e.g. sales/sdr)
  *
  * For direct-addressable channels (telegram, whatsapp, etc.), --platform-id
  * is typically the same as the handle in --user-id, with the channel prefix.
@@ -49,6 +50,7 @@ import { addMember } from '../src/modules/permissions/db/agent-group-members.js'
 import { getUserRoles, grantRole } from '../src/modules/permissions/db/user-roles.js';
 import { upsertUser } from '../src/modules/permissions/db/users.js';
 import { ensureContainerConfig, updateContainerConfigScalars } from '../src/db/container-configs.js';
+import { createAgentFromTemplate } from '../src/templates/create-agent.js';
 import { namespacedPlatformId } from '../src/platform-id.js';
 import type { AgentGroup, MessagingGroup } from '../src/types.js';
 
@@ -59,13 +61,15 @@ interface Args {
   userId: string;
   platformId: string;
   displayName: string;
-  agentName: string;
+  /** Explicit --agent-name only; absent falls back to the template's name or the display name. */
+  agentName?: string;
+  /** Local template ref under templates/ to stamp the agent group from. */
+  template?: string;
   welcome: string;
   role: Role;
 }
 
-const DEFAULT_WELCOME =
-  'System instruction: run /welcome to introduce yourself to the user on this new channel.';
+const DEFAULT_WELCOME = 'System instruction: run /welcome to introduce yourself to the user on this new channel.';
 
 const DEFAULT_ROLE: Role = 'owner';
 
@@ -99,12 +103,14 @@ function parseArgs(argv: string[]): Args {
         out.welcome = val;
         i++;
         break;
+      case '--template':
+        out.template = val;
+        i++;
+        break;
       case '--role': {
         const raw = (val ?? '').toLowerCase();
         if (raw !== 'owner' && raw !== 'admin' && raw !== 'member') {
-          console.error(
-            `Invalid --role: ${raw} (expected 'owner', 'admin', or 'member')`,
-          );
+          console.error(`Invalid --role: ${raw} (expected 'owner', 'admin', or 'member')`);
           process.exit(2);
         }
         out.role = raw;
@@ -129,7 +135,8 @@ function parseArgs(argv: string[]): Args {
     userId: out.userId!,
     platformId: out.platformId!,
     displayName: out.displayName!,
-    agentName: out.agentName?.trim() || out.displayName!,
+    agentName: out.agentName?.trim() || undefined,
+    template: out.template?.trim() || undefined,
     welcome: out.welcome?.trim() || DEFAULT_WELCOME,
     role: out.role ?? DEFAULT_ROLE,
   };
@@ -187,41 +194,77 @@ async function main(): Promise<void> {
   // Owner grant is deferred until after the agent group is resolved, since
   // an admin grant is scoped to that group. See step 2b.
 
-  // 2. Agent group + filesystem.
-  const folder = `dm-with-${normalizeName(args.displayName)}`;
+  // 2. Agent group + filesystem. With --template, stamp the group from a
+  // LOCAL template under templates/ via the same loader
+  // `ncl groups create --template` uses — it mints id/folder, defers the
+  // instruction surface to .seed.md, and writes MCP servers + skills. Templates
+  // carry no provider; the normal provider step sets the runtime. Otherwise mint
+  // a bare DM group and seed a minimal persona.
+  //
+  // The runtime provider picked in setup applies to the group whether it came
+  // from a template or not. Applied once below, after the group exists.
   const pickedProvider = process.env.NANOCLAW_PICKED_PROVIDER?.trim().toLowerCase();
-  let ag: AgentGroup | undefined = getAgentGroupByFolder(folder);
-  if (!ag) {
-    const agId = generateId('ag');
-    createAgentGroup({
-      id: agId,
-      name: args.agentName,
-      folder,
-      agent_provider: null,
-      created_at: now,
-    });
-    ag = getAgentGroupByFolder(folder)!;
-    console.log(`Created agent group: ${ag.id} (${folder})`);
+  const agentName = args.agentName ?? args.displayName;
+  let ag: AgentGroup;
+  let folder: string;
+  if (args.template) {
+    // Without an explicit --agent-name the loader names the group after the
+    // template's folder, not after an arbitrary path segment.
+    const templateName = args.agentName ?? args.template.split('/').pop() ?? args.template;
+    // Re-runs (e.g. a setup retry after a failed welcome hand-off) must not
+    // stamp a duplicate group and double-wire the DM. Reuse by folder, the
+    // same idempotence key the DM branch below uses; the loader would
+    // otherwise suffix the folder and mint a second group every run.
+    const existing = getAgentGroupByFolder(normalizeName(templateName));
+    if (existing) {
+      ag = existing;
+      folder = ag.folder;
+      console.log(`Reusing agent group: ${ag.id} (${folder})`);
+    } else {
+      ag = createAgentFromTemplate(args.template, { name: args.agentName });
+      folder = ag.folder;
+      console.log(`Created agent group from template ${args.template}: ${ag.id} (${folder})`);
+    }
   } else {
-    console.log(`Reusing agent group: ${ag.id} (${folder})`);
+    folder = `dm-with-${normalizeName(args.displayName)}`;
+    const existing = getAgentGroupByFolder(folder);
+    if (!existing) {
+      const agId = generateId('ag');
+      createAgentGroup({
+        id: agId,
+        name: agentName,
+        folder,
+        agent_provider: null,
+        created_at: now,
+      });
+      ag = getAgentGroupByFolder(folder)!;
+      console.log(`Created agent group: ${ag.id} (${folder})`);
+    } else {
+      ag = existing;
+      console.log(`Reusing agent group: ${ag.id} (${folder})`);
+    }
+    // Ensure the config row exists; defer workspace scaffolding to the first
+    // spawn (group-init), where the DB-resolved provider decides the surface
+    // (Claude: CLAUDE.local.md; a surfaces-owning provider: the memory scaffold)
+    // — so a non-Claude group never gets stale CLAUDE.* files written here.
+    ensureContainerConfig(ag.id);
+    const groupDir = path.resolve(GROUPS_DIR, folder);
+    fs.mkdirSync(groupDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(groupDir, '.seed.md'),
+      `# ${agentName}\n\n` +
+        `You are ${agentName}, a personal NanoClaw agent for ${args.displayName}. ` +
+        'When the user first reaches out (or you receive a system welcome prompt), introduce yourself briefly and invite them to chat. Keep replies concise.\n',
+    );
   }
-  // Ensure the config row exists; defer workspace scaffolding to the first
-  // spawn (group-init), where the DB-resolved provider decides the surface
-  // (Claude: CLAUDE.local.md; a surfaces-owning provider: the memory scaffold)
-  // — so a non-Claude group never gets stale CLAUDE.* files written here.
-  ensureContainerConfig(ag.id);
-  // Runtime provider lives on the config row, not the deprecated agent_provider.
+
+  // Apply the setup-picked runtime provider to whichever group we just made
+  // (template or DM). The config row exists by now (createAgentFromTemplate or
+  // ensureContainerConfig above). Without this a template group stays
+  // provider=null and resolveProviderName falls back to 'claude'.
   if (pickedProvider && pickedProvider !== 'claude') {
     updateContainerConfigScalars(ag.id, { provider: pickedProvider });
   }
-  const groupDir = path.resolve(GROUPS_DIR, folder);
-  fs.mkdirSync(groupDir, { recursive: true });
-  fs.writeFileSync(
-    path.join(groupDir, '.seed.md'),
-    `# ${args.agentName}\n\n` +
-      `You are ${args.agentName}, a personal NanoClaw agent for ${args.displayName}. ` +
-      'When the user first reaches out (or you receive a system welcome prompt), introduce yourself briefly and invite them to chat. Keep replies concise.\n',
-  );
 
   // 2b. Assign the user a role for this agent group. The caller picks via
   // --role; the channel drivers default to 'owner' for the self-host case.
@@ -232,9 +275,7 @@ async function main(): Promise<void> {
   // getUserRoles prevents duplicates on re-runs.
   const existingRoles = getUserRoles(userId);
   if (args.role === 'owner') {
-    const alreadyOwner = existingRoles.some(
-      (r) => r.role === 'owner' && r.agent_group_id === null,
-    );
+    const alreadyOwner = existingRoles.some((r) => r.role === 'owner' && r.agent_group_id === null);
     if (!alreadyOwner) {
       grantRole({
         user_id: userId,
@@ -247,9 +288,7 @@ async function main(): Promise<void> {
     // Owner's agent group gets global CLI access
     updateContainerConfigScalars(ag.id, { cli_scope: 'global' });
   } else if (args.role === 'admin') {
-    const alreadyAdmin = existingRoles.some(
-      (r) => r.role === 'admin' && r.agent_group_id === ag.id,
-    );
+    const alreadyAdmin = existingRoles.some((r) => r.role === 'admin' && r.agent_group_id === ag.id);
     if (!alreadyAdmin) {
       grantRole({
         user_id: userId,
@@ -305,11 +344,7 @@ async function main(): Promise<void> {
   });
 
   const roleLabel =
-    args.role === 'owner'
-      ? 'owner (global)'
-      : args.role === 'admin'
-        ? `admin (scoped to ${ag.id})`
-        : 'member';
+    args.role === 'owner' ? 'owner (global)' : args.role === 'admin' ? `admin (scoped to ${ag.id})` : 'member';
 
   console.log('');
   console.log('Init complete.');
@@ -354,11 +389,7 @@ async function sendWelcomeViaCliSocket(
     };
 
     socket.once('error', (err) =>
-      settle(
-        new Error(
-          `CLI socket at ${sockPath} not reachable: ${err.message}. Is the NanoClaw service running?`,
-        ),
-      ),
+      settle(new Error(`CLI socket at ${sockPath} not reachable: ${err.message}. Is the NanoClaw service running?`)),
     );
     socket.once('connect', () => {
       const payload =

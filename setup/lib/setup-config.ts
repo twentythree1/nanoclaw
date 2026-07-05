@@ -106,6 +106,16 @@ export const CONFIG: Entry[] = [
     validate: (v) => (v.trim() ? undefined : 'Required'),
   },
 
+  {
+    key: 'templatePath',
+    label: 'First-agent template',
+    help: 'Create the first agent from a local template — a path under templates/ (e.g. sales/sdr). Skips the template picker.',
+    surface: 'flag+ui',
+    group: 'Agent',
+    type: 'string',
+    placeholder: '<folder>/<template>',
+  },
+
   // Existing env-var knobs — flag-only so they don't clutter the UI screen.
   {
     key: 'skip',

@@ -26,6 +26,7 @@ import { BACK_TO_CHANNEL_SELECTION, type ChannelFlowResult } from '../lib/back-n
 import { confirmThenOpen, formatNoteLink, openUrl } from '../lib/browser.js';
 import { brightSelect } from '../lib/bright-select.js';
 import { askOperatorRole } from '../lib/role-prompt.js';
+import { templateCliArgs } from '../lib/picked-template.js';
 import {
   type Block,
   type StepResult,
@@ -141,6 +142,7 @@ export async function runTelegramChannel(displayName: string): Promise<ChannelFl
       '--display-name', displayName,
       '--agent-name', agentName,
       '--role', role,
+      ...templateCliArgs(),
     ],
     {
       running: `Connecting ${agentName} to your Telegram chat…`,
