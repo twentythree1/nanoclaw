@@ -860,8 +860,9 @@ const INSTALLABLE_PROVIDERS = [
  * `--template` flag. The normal auth step picks the runtime (templates carry
  * no provider).
  *
- * An empty or unreachable source isn't fatal — the picker is re-offered, and
- * "No template" always continues with a standard agent.
+ * An empty or unreachable source isn't fatal, and every template list has a
+ * "← Back" option — both paths re-offer this picker. "No template" always
+ * continues with a standard agent.
  */
 async function runTemplateSetup(): Promise<void> {
   const preset = getPickedTemplate();
@@ -934,6 +935,7 @@ async function pickFromLibrary(): Promise<string | undefined> {
     }
     spin.stop(`Found ${templates.length} template${templates.length === 1 ? '' : 's'}.`);
     const ref = await chooseTemplate(templates);
+    if (!ref) return undefined; // backed out — re-offer the source picker
     // Don't clobber a template the operator already has locally (and may have
     // edited); keep their copy. A copy failure re-offers the picker rather than
     // crashing setup.
@@ -969,19 +971,27 @@ async function pickFromLocal(): Promise<string | undefined> {
   return chooseTemplate(templates);
 }
 
-async function chooseTemplate(templates: TemplateEntry[]): Promise<string> {
-  return ensureAnswer(
+// NUL can't appear in a folder name on any OS, so this never collides with a ref.
+const BACK_TO_SOURCE_PICKER = '\0back';
+
+/** Pick a template ref, or undefined if the user backed out to the source picker. */
+async function chooseTemplate(templates: TemplateEntry[]): Promise<string | undefined> {
+  const ref = ensureAnswer(
     await p.autocomplete<string>({
       message: 'Choose a template',
-      options: templates.map((t) => ({
-        value: t.ref,
-        label: t.name,
-        hint: t.ref.includes('/') ? t.ref : undefined,
-      })),
+      options: [
+        ...templates.map((t) => ({
+          value: t.ref,
+          label: t.name,
+          hint: t.ref.includes('/') ? t.ref : undefined,
+        })),
+        { value: BACK_TO_SOURCE_PICKER, label: '← Back' },
+      ],
       maxItems: 5,
       placeholder: 'type to search',
     }),
   );
+  return ref === BACK_TO_SOURCE_PICKER ? undefined : ref;
 }
 
 async function askAgentProviderChoice(): Promise<string> {
