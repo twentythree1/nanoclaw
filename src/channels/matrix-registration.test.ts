@@ -7,20 +7,14 @@
  * Behavior, not structural: it imports the real barrel and asserts the registry
  * actually contains the channel. This reflects what happens at host boot — if the
  * `import './matrix.js';` line is deleted, or the barrel fails to evaluate for any
- * reason (so the channel genuinely would not register), this goes red. A structural
- * check of the import line would falsely pass in that second case.
+ * reason (so the channel genuinely would not register), this goes red.
  *
- * Importing the barrel is safe: registration is a pure top-level call, and matrix.ts
- * builds the SDK adapter / bridge only inside its factory (invoked at host startup),
- * never at import. It does require the adapter package (`@beeper/chat-adapter-matrix`) to be installed,
- * which holds in a composed install: the skill's `pnpm install` step runs before this
- * test — so this test also implicitly guards that dependency (an unmocked import throws
- * if the package is missing).
- *
- * matrix is a Chat SDK channel: matrix.ts also consumes a load-bearing *core* API —
- * `createChatSdkBridge(...)` from ./chat-sdk-bridge.js. That core-consumption is a
- * typed call, so the build/typecheck leg (`pnpm run build`) guards it against upstream
- * drift, not this test. Every Chat SDK channel follows this same shape.
+ * matrix is a NATIVE adapter (no Chat SDK bridge): it implements ChannelAdapter
+ * directly and depends on `matrix-bot-sdk` (which pulls the native crypto binding
+ * `@matrix-org/matrix-sdk-crypto-nodejs`). Importing the barrel is safe: registration
+ * is a pure top-level call and matrix.ts builds the SDK client only inside setup()
+ * (run at host startup), never at import. An unmocked import would still throw if the
+ * package were missing, so this test also implicitly guards that dependency.
  */
 import { describe, it, expect } from 'vitest';
 
