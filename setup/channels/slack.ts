@@ -33,6 +33,7 @@ import { brightSelect } from '../lib/bright-select.js';
 import { openUrl } from '../lib/browser.js';
 import { isHeadless } from '../platform.js';
 import { askOperatorRole } from '../lib/role-prompt.js';
+import { templateCliArgs } from '../lib/picked-template.js';
 import { ensureAnswer, fail, runQuietChild } from '../lib/runner.js';
 import { readEnvKey } from '../environment.js';
 import { accentGreen, fmtDuration, note, wrapForGutter } from '../lib/theme.js';
@@ -114,6 +115,7 @@ export async function runSlackChannel(displayName: string): Promise<ChannelFlowR
       '--display-name', displayName,
       '--agent-name', agentName,
       '--role', role,
+      ...templateCliArgs(),
     ],
     {
       running: `Wiring ${agentName} to your Slack DMs…`,

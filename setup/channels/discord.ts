@@ -31,6 +31,7 @@ import { BACK_TO_CHANNEL_SELECTION, type ChannelFlowResult } from '../lib/back-n
 import { brightSelect } from '../lib/bright-select.js';
 import { confirmThenOpen, formatNoteLink } from '../lib/browser.js';
 import { askOperatorRole } from '../lib/role-prompt.js';
+import { templateCliArgs } from '../lib/picked-template.js';
 import { ensureAnswer, fail, runQuietChild } from '../lib/runner.js';
 import { readEnvKey } from '../environment.js';
 import { accentGreen, brandBody, fmtDuration, note } from '../lib/theme.js';
@@ -123,6 +124,7 @@ export async function runDiscordChannel(displayName: string): Promise<ChannelFlo
       '--display-name', displayName,
       '--agent-name', agentName,
       '--role', role,
+      ...templateCliArgs(),
     ],
     {
       running: `Connecting ${agentName} to your Discord DMs…`,
