@@ -98,7 +98,7 @@ function renderManifest(opts: ManifestOptions): string {
       {
         botId: opts.appId,
         scopes: ['personal', 'team', 'groupchat'],
-        supportsFiles: false,
+        supportsFiles: true,
         isNotificationOnly: false,
       },
     ],

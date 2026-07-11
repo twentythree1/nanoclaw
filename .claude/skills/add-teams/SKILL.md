@@ -185,7 +185,7 @@ Create a `manifest.json`:
   "bots": [{
     "botId": "YOUR_APP_ID",
     "scopes": ["personal", "team", "groupchat"],
-    "supportsFiles": false,
+    "supportsFiles": true,
     "isNotificationOnly": false
   }],
   "permissions": ["identity", "messageTeamMembers"],
